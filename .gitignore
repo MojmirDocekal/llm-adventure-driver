@@ -1,0 +1,14 @@
+# transcripts and game state
+advent_session.log
+*.sav
+*.qzl
+
+# game story files (proprietary - do not commit!)
+*.z3
+*.z5
+*.z8
+*.dat
+
+python/
+__pycache__/
+*.pyc
