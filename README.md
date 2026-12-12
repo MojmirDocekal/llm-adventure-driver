@@ -37,6 +37,10 @@ A direct OpenAI-compatible HTTP mode (e.g. z.ai GLM-Flash) is also built in.
 - 🤖 LLM proposes moves; human confirms each one (hands-off mode possible)
 - 🧠 Brain backends: `nanobot` CLI (default, uses its provider failover) or
   direct HTTP to an OpenAI-compatible API
+- 🔁 **Anti-loop**: the script detects when the LLM keeps repeating the same
+  futile move, and on game start it asks nanobot to find a walkthrough
+  (cached to `~/games/walkthroughs/<game>.txt`) that is fed as context —
+  with an explicit "break the loop" nudge when circles are detected
 - 🎨 Modern looks: ANSI colors + emoji decoration (display only — logs and
   LLM context stay raw)
 - 📜 Full transcript saved to `~/advent_session.log`
@@ -82,6 +86,7 @@ python3 play_advent.py --heuristic
 | `--heuristic` | dumb scripted player, no LLM |
 | `--model`, `--base-url`, `--api-key` | for `--llm api` |
 | `--nanobot-bin` | path to the nanobot CLI |
+| `--walkthrough {auto,off}` | `auto` (default): fetch a walkthrough via nanobot once per game, cache it in `~/games/walkthroughs/`, and feed it as anti-loop context |
 
 ## How it works
 

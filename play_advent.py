@@ -18,6 +18,7 @@ At the confirmation prompt:
 """
 
 import argparse
+import collections
 import os
 import re
 import shlex
@@ -154,7 +155,8 @@ def llm_command(base_url, api_key, model, history, game_text):
         "'look'). No explanations, no quotes, no punctuation, one line only. "
         "Prefer exploring systematically: carry the lamp, collect treasures, "
         "keep track of where you are. If the output shows a question, answer it "
-        "with the appropriate short word."
+        "with the appropriate short word. Never repeat a move that just failed "
+        "or that returned you to the same place; if stuck, vary your approach."
     )
     msgs = [{"role": "system", "content": system}]
     for cmd, resp in history[-8:]:
@@ -207,7 +209,10 @@ SYSTEM_RULES = (
     "'take lamp', 'enter building', 'look'. No explanations, no quotes, "
     "one line only. Explore systematically: carry the lamp, collect treasures, "
     "remember where you are. If the game asks a question, answer it with a "
-    "short word."
+    "short word. Never repeat a move that just failed or that returned you to "
+    "the same place; if stuck, vary your approach or use the walkthrough "
+    "excerpt you are given. Do NOT follow the walkthrough blindly — prefer "
+    "normal play until you detect you are going in circles."
 )
 
 
@@ -223,15 +228,67 @@ def find_nanobot():
     return shutil.which("nanobot") or os.path.expanduser("~/.local/bin/nanobot")
 
 
-def llm_command_nanobot(nanobot_bin, history, game_text):
+WALK_DIR = os.path.expanduser("~/games/walkthroughs")
+WALK_BUDGET = 2400      # chars of walkthrough fed per turn
+
+
+def walk_path_for(stem):
+    return os.path.join(WALK_DIR, stem + ".txt")
+
+
+def fetch_walkthrough(nanobot_bin, stem, opening_text):
+    """Ask the nanobot agent (has web access) to find and save a walkthrough.
+    One-time per game; result is cached in ~/games/walkthroughs/."""
+    os.makedirs(WALK_DIR, exist_ok=True)
+    path = walk_path_for(stem)
+    prompt = (
+        f"The user is about to play the interactive fiction game with story file "
+        f"'{stem}.z-code'. Opening text: \"{opening_text[:200]}\". "
+        "Identify the game, then find a full plain-text walkthrough for it. Good "
+        "sources: IFDB (ifdb.org — the game page's Walkthrough/Spoiler link), the "
+        "IF Archive's if-archive/solutions directory, or reputable fansites. "
+        f"Save ONLY the walkthrough text (plain text, no HTML, no commentary) into "
+        f"the file {path} — create the directory if needed. Then reply with exactly "
+        "one line: WALKTHROUGH SAVED"
+    )
+    try:
+        subprocess.run(
+            [nanobot_bin, "agent", "--classic", "--no-markdown", "--no-logs", "-m", prompt],
+            capture_output=True, text=True, timeout=180,
+        )
+    except (subprocess.TimeoutExpired, OSError) as e:
+        print(f"[walkthrough fetch failed: {e}]", file=sys.stderr)
+        return False
+    return os.path.exists(path) and os.path.getsize(path) > 200
+
+
+def load_walkthrough(stem):
+    path = walk_path_for(stem)
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read(WALK_BUDGET).strip()
+    except OSError:
+        return None
+
+
+def llm_command_nanobot(nanobot_bin, history, game_text, walk=None, loop_cmd=None):
     """Ask the local nanobot agent CLI (uses its configured model preset)."""
     turns = "".join(
         f"--- previous command: {c}\n{r[-400:]}\n" for c, r in history[-3:]
     )
     prompt = (SYSTEM_RULES
               + "\n\nRECENT GAME OUTPUT:\n" + turns
-              + "\nCURRENT GAME OUTPUT:\n" + game_text[-1200:]
-              + "\n\nYour next command (one line, only the command):")
+              + "\nCURRENT GAME OUTPUT:\n" + game_text[-1200:])
+    if walk:
+        prompt += ("\n\nWALKTHROUGH EXCERPT (for orientation; follow it only "
+                   "from the step matching your current location):\n" + walk)
+    if loop_cmd:
+        prompt += (f"\n\nWARNING: You are stuck in a loop repeating '{loop_cmd}' "
+                   "and getting nowhere. Break the loop: try a different direction, "
+                   "examine or use items, or take the NEXT step from the walkthrough "
+                   "starting at the last point you recognize. Do not go back the way "
+                   "you came.")
+    prompt += "\n\nYour next command (one line, only the command):"
     try:
         res = subprocess.run(
             [nanobot_bin, "agent", "--classic", "--no-markdown", "--no-logs", "-m", prompt],
@@ -272,6 +329,9 @@ def main():
                     help="brain: local nanobot CLI (default) or direct z.ai API")
     ap.add_argument("--nanobot-bin", default=find_nanobot(),
                     help="path to the nanobot CLI")
+    ap.add_argument("--walkthrough", choices=("auto", "off"), default="auto",
+                    help="auto: fetch a walkthrough via nanobot once per game "
+                         "and feed it as anti-loop context (default); off: skip")
     args = ap.parse_args()
 
     if args.llm == "api" and not args.heuristic and not args.api_key:
@@ -305,12 +365,40 @@ def main():
             out = game.read_until_prompt()
             show(out)
 
+        # --- walkthrough: cached in ~/games/walkthroughs/, fetched once ---
+        walk = None
+        stem = os.path.splitext(os.path.basename(
+            shlex.split(args.cmd)[-1]))[0]
+        if args.walkthrough == "auto":
+            walk = load_walkthrough(stem)
+            if walk is None:
+                print(f"\n[no walkthrough for '{stem}' — asking nanobot to "
+                      f"find and save one to {WALK_DIR}/ (one-time, may take a "
+                      "minute or two)...]")
+                if fetch_walkthrough(args.nanobot_bin, stem, out):
+                    walk = load_walkthrough(stem)
+                    print("[walkthrough saved — it will be reused on future "
+                          "runs]")
+                else:
+                    print("[no walkthrough obtained — playing without it]")
+
         while game.alive():
             turn += 1
+            # loop detection: same (command, response-prefix) >=3 times lately
+            loop_cmd = None
+            if len(history) >= 3:
+                sigs = [(c, r.strip()[:80]) for c, r in history[-6:]]
+                top, n = collections.Counter(sigs).most_common(1)[0]
+                if n >= 3:
+                    loop_cmd = top[0][0]
+                    print(f"\n[{C.YELLOW}⚡ loop detected on '{loop_cmd}' — "
+                          f"nudging the LLM{C.RESET}]") if not args.plain else \
+                        print(f"\n[loop detected on '{loop_cmd}' — nudging the LLM]")
             if args.heuristic:
                 cmd = heuristic_command(turn)
             elif args.llm == "nanobot":
-                cmd = llm_command_nanobot(args.nanobot_bin, history, out)
+                cmd = llm_command_nanobot(args.nanobot_bin, history, out,
+                                          walk=walk, loop_cmd=loop_cmd)
             else:
                 cmd = llm_command(args.base_url, args.api_key, args.model, history, out)
 
