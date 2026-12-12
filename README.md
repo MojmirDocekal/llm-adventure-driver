@@ -38,9 +38,19 @@ A direct OpenAI-compatible HTTP mode (e.g. z.ai GLM-Flash) is also built in.
 - 🧠 Brain backends: `nanobot` CLI (default, uses its provider failover) or
   direct HTTP to an OpenAI-compatible API
 - 🔁 **Anti-loop**: the script detects when the LLM keeps repeating the same
-  futile move, and on game start it asks nanobot to find a walkthrough
-  (cached to `~/games/walkthroughs/<game>.txt`) that is fed as context —
-  with an explicit "break the loop" nudge when circles are detected
+  futile move and nudges it to break out
+- 📖 **Walkthrough follower**: on first run it asks nanobot to find a real
+  step-by-step command walkthrough (hints pages and plot trees are rejected;
+  cached to `~/games/walkthroughs/<game>.txt`). The walkthrough is parsed
+  into numbered steps and tracked as you play:
+  - default (`--walkthrough auto`): each turn the LLM gets the plan from its
+    *current* position — "recently completed steps → NEXT STEPS" — plus a
+    nudge to get back on route after straying
+  - `--walkthrough strict`: the walkthrough commands are sent directly;
+    the LLM only wakes up when a step fails or the game asks something
+  - when the walkthrough runs out, play continues in free LLM mode
+  (formats understood: `>`-prefixed, numbered/bulleted lists, and plain
+  one-command-per-line solve logs)
 - 🎨 Modern looks: ANSI colors + emoji decoration (display only — logs and
   LLM context stay raw)
 - 📜 Full transcript saved to `~/advent_session.log`
@@ -63,6 +73,9 @@ python3 play_advent.py --llm api --model glm-4.5-flash \
 
 # no LLM at all (plumbing test)
 python3 play_advent.py --heuristic
+
+# follow a walkthrough command-by-command, LLM only recovers on failures
+python3 play_advent.py --cmd "dfrotz ~/games/I-0.z5" --walkthrough strict
 ```
 
 ## The turn loop

@@ -45,35 +45,59 @@ class C:
     BLUE = "\033[34m"; MAGENTA = "\033[35m"; CYAN = "\033[36m"
 
 
+STATUS_RE = re.compile(r"score\s*:\s*\d|time\s*:\s*\d|moves\s*:|turns\s*:")
+ITEM_RE = re.compile(
+    r"^(there (is|are)|you can (also )?see|on the |something)")
+HERE_RE = re.compile(r"here|nearby|lying|ground")
+BAD_ROOM_RE = re.compile(r"[.!?,;:()\"']")
+
+
 def decorate(text):
     """Add colors + emoji to game output for human eyes only."""
     out = []
+    prev_status = False
     for line in text.splitlines(keepends=True):
         s = line.rstrip("\n")
         nl = line[len(s):]
         low = s.lower().strip()
-        if re.search(r"score\s*:\s*\d+.*moves\s*:\s*\d+", low):          # status bar
+        if STATUS_RE.search(low) and len(s) < 100:                       # status bar
             t = f"{C.CYAN}{C.BOLD}{s.strip()}{C.RESET}"
+            prev_status = True
+        elif (prev_status and s.strip() and len(s) <= 45
+              and not BAD_ROOM_RE.search(s)):                            # room name
+            t = f"{C.BLUE}{C.BOLD}📍 {s.strip()}{C.RESET}"
+            prev_status = False
         elif re.match(r"you scored|scored \d+ out of", low):
             t = f"{C.CYAN}{C.BOLD}🧭 {s.strip()}{C.RESET}"
-        elif re.match(r"(there (is|are)|on the |something)", low) and re.search(r"here|nearby|lying|ground", low):
+            prev_status = False
+        elif ITEM_RE.match(low) and HERE_RE.search(low):
             t = f"{C.GREEN}📦 {s.strip()}{C.RESET}"
+            prev_status = False
         elif "treasure" in low:
             t = f"{C.YELLOW}✨ {s.strip()}{C.RESET}"
+            prev_status = False
         elif "pitch black" in low or "grue" in low:
             t = f"{C.BLUE}🕯️ {s.strip()}{C.RESET}"
+            prev_status = False
         elif "died" in low or "death" in low:
             t = f"{C.BOLD}{C.RED}💀 {s.strip()}{C.RESET}"
+            prev_status = False
         elif low in ("ok", "taken.", "dropped.", "done."):
             t = f"{C.DIM}{C.GREEN}✔ {s.strip()}{C.RESET}"
+            prev_status = False
         elif re.match(r"(you can't|you don't|there's no|it's not|you can not|you have)", low):
             t = f"{C.DIM}{C.RED}{s.strip()}{C.RESET}"
+            prev_status = False
         elif low == ">":                                               # bare prompt
             t = f"{C.BOLD}{C.MAGENTA}>{C.RESET} "
+            prev_status = False
         elif s.startswith(">") and s[1:2] == " ":                       # echoed command
             t = f"{C.BOLD}{C.MAGENTA}>{C.RESET} {C.BOLD}{s[2:].strip()}{C.RESET}"
+            prev_status = False
         else:
             t = s
+            if s.strip():
+                prev_status = False
         out.append(t + nl)
     return "".join(out)
 
@@ -298,10 +322,55 @@ class Walkthrough:
                 continue                    # decorative separator
             else:
                 loc = line
+        if not self.steps:
+            self._parse_fallback(text)
         self.norm = [norm_cmd(s["cmd"]) for s in self.steps]
         self.pos = 0                        # index of next unexecuted step
         self.miss_streak = 0                # turns since the route last matched
         self.last_ok_turn = -99
+
+    def _parse_fallback(self, text):
+        """Second pass: pure command lists, numbered or bulleted lists."""
+        lines = []
+        for raw in text.splitlines():
+            line = raw.strip()
+            if (not line or line.startswith("#")
+                    or re.fullmatch(r"[-=_*.·—]+", line)):
+                continue
+            lines.append(line)
+        # pure command list (e.g. a saved solve transcript), one per line:
+        # accept only if nearly every line starts with a known verb and is short
+        bare = [l for l in lines if self._VERB_RE.match(l.lower())
+                and len(l) <= 60]
+        if len(bare) >= 5 and len(bare) >= 0.8 * len(lines):
+            self.steps = [{"cmd": l, "loc": None} for l in bare]
+            return
+        loc = None
+        for line in lines:
+            m = self._ITEM_RE.match(line)
+            if m and self._VERB_RE.match(m.group(1).lower()) \
+                    and len(m.group(1)) <= 45 and len(m.group(1).split()) <= 6:
+                cmd = re.sub(r"\s*[-—–].*$", "", m.group(1)).strip()
+                self.steps.append({"cmd": cmd, "loc": loc})
+            elif not self.steps:
+                bm = re.match(r"^\[(.+)\]$", line)
+                loc = bm.group(1) if bm else line
+            elif re.match(r"^\[(.+)\]$", line):
+                loc = line
+
+    # fallback formats for walkthroughs that don't use '>' prefixes:
+    # numbered lists ("1. open purse"), bullets ("- open purse"), and
+    # pure command lists ("TAKE LAMP", one per line — saved solve logs)
+    _ITEM_RE = re.compile(r"^\s*(?:\d+[.)]|[-*•])\s+(.+)($|\s*[-—–(])")
+    _VERB_RE = re.compile(
+        r"^(open|close|take|get|pick|drop|put|go|walk|run|enter|exit|leave|"
+        r"n|s|e|w|u|d|ne|nw|se|sw|north|south|east|west|up|down|out|look|l|"
+        r"x|z|g|examine|read|move|push|pull|turn|search|unlock|lock|kill|"
+        r"attack|wait|again|inventory|i|climb|crawl|hide|board|get in|give|"
+        r"show|ask|tell|answer|say|order|buy|eat|drink|wear|remove|buckle|"
+        r"unbuckle|fasten|unfasten|light|burn|pour|fill|dig|wave|ring|touch|"
+        r"spray|shoot|swing|tie|blow|pray|sleep|wake|jump|swim|listen|smell|"
+        r"taste|cut|hit|kick|hitchhike|cross|drop)\b")
 
     def __len__(self):
         return len(self.steps)
@@ -364,30 +433,61 @@ def walk_path_for(stem):
     return os.path.join(WALK_DIR, stem + ".txt")
 
 
+def _parse_step_count(path):
+    """How many playable steps a saved walkthrough file parses into."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return len(Walkthrough(f.read()))
+    except OSError:
+        return 0
+
+
 def fetch_walkthrough(nanobot_bin, stem, opening_text):
     """Ask the nanobot agent (has web access) to find and save a walkthrough.
-    One-time per game; result is cached in ~/games/walkthroughs/."""
+    One-time per game; result is cached in ~/games/walkthroughs/. The result
+    must parse into actual commands — hint sheets and plot trees are rejected
+    and one retry with a stricter prompt is attempted."""
     os.makedirs(WALK_DIR, exist_ok=True)
     path = walk_path_for(stem)
-    prompt = (
+    base = (
         f"The user is about to play the interactive fiction game with story file "
         f"'{stem}.z-code'. Opening text: \"{opening_text[:200]}\". "
-        "Identify the game, then find a full plain-text walkthrough for it. Good "
-        "sources: IFDB (ifdb.org — the game page's Walkthrough/Spoiler link), the "
-        "IF Archive's if-archive/solutions directory, or reputable fansites. "
-        f"Save ONLY the walkthrough text (plain text, no HTML, no commentary) into "
-        f"the file {path} — create the directory if needed. Then reply with exactly "
-        "one line: WALKTHROUGH SAVED"
+        "Identify the game, then find a full STEP-BY-STEP COMMAND WALKTHROUGH "
+        "for it: the exact player commands in order, one per line, ideally each "
+        "on a line starting with '>'. This must be a walkthrough of commands — "
+        "NOT a hints page, NOT Invisiclues, NOT a plot tree or travelogue. Good "
+        "sources: the IFDB (ifdb.org) game page's Walkthrough/Spoiler link, "
+        "stepwise solution files in the IF Archive's if-archive/solutions "
+        "directory, or reputable fansites. "
+        f"Save ONLY the walkthrough commands (plain text, no HTML, no "
+        f"commentary) into the file {path} — create the directory if needed. "
+        "If you cannot find a true command-by-command walkthrough, save "
+        "nothing and reply exactly: NO STEPWISE WALKTHROUGH. "
+        "If you saved the file, reply with exactly one line: WALKTHROUGH SAVED"
     )
-    try:
-        subprocess.run(
-            [nanobot_bin, "agent", "--classic", "--no-markdown", "--no-logs", "-m", prompt],
-            capture_output=True, text=True, timeout=180,
-        )
-    except (subprocess.TimeoutExpired, OSError) as e:
-        print(f"[walkthrough fetch failed: {e}]", file=sys.stderr)
-        return False
-    return os.path.exists(path) and os.path.getsize(path) > 200
+    strict = (
+        "The previous document was rejected because it contained no player "
+        "commands. Find a walkthrough consisting ONLY of commands the player "
+        "types, in order — like:\n> open mailbox\n> north\n> take lamp\n"
+        "Suitable sources: IFDB walkthrough links, '.step' or 'walkthrough' "
+        "files in if-archive/solutions, transcripts, fan sites. If none "
+        "exists, save nothing and reply NO STEPWISE WALKTHROUGH. Otherwise "
+        f"save the commands only into {path} and reply WALKTHROUGH SAVED"
+    )
+    for attempt, prompt in enumerate((base, strict)):
+        try:
+            subprocess.run(
+                [nanobot_bin, "agent", "--classic", "--no-markdown", "--no-logs", "-m", prompt],
+                capture_output=True, text=True, timeout=180,
+            )
+        except (subprocess.TimeoutExpired, OSError) as e:
+            print(f"[walkthrough fetch failed: {e}]", file=sys.stderr)
+            return False
+        if os.path.exists(path) and _parse_step_count(path) >= 3:
+            return True
+        if os.path.exists(path):
+            os.remove(path)          # junk (hints/plot tree) — don't keep it
+    return False
 
 
 def load_walkthrough(stem):
@@ -493,6 +593,15 @@ def main():
         confirm_fmt = "[Enter=send | type your own | q=quit] > "
     history = []   # list of (command, response)
     turn = 0
+    ends_nl = {"ok": True}
+
+    def show(text):
+        print(text if args.plain else decorate(text), end="")
+        ends_nl["ok"] = bool(text) and text.endswith("\n")
+
+    def note(msg):
+        # keep status messages off the game's bare '> ' prompt line
+        print(("" if ends_nl["ok"] else "\n") + msg)
 
     def human_confirm():
         try:
@@ -525,21 +634,27 @@ def main():
         if args.walkthrough != "off":
             text = load_walkthrough(stem)
             if text is None:
-                print(f"\n[no walkthrough for '{stem}' — asking nanobot to "
-                      f"find and save one to {WALK_DIR}/ (one-time, may take a "
-                      "minute or two)...]")
+                note(f"[no walkthrough for '{stem}' — asking nanobot to "
+                     f"find and save one to {WALK_DIR}/ (one-time, may take a "
+                     "minute or two)...]")
                 if fetch_walkthrough(args.nanobot_bin, stem, out):
                     text = load_walkthrough(stem)
-                    print("[walkthrough saved — it will be reused on future "
-                          "runs]")
+                    note("[walkthrough saved — it will be reused on future "
+                         "runs]")
                 else:
-                    print("[no walkthrough obtained — playing without it]")
+                    note("[no step-by-step walkthrough found — playing "
+                         "without it (hints pages don't count)]")
             if text:
                 walk_obj = Walkthrough(text)
-                mode = ("following strictly; LLM recovers on failures"
-                        if args.walkthrough == "strict"
-                        else "fed as an on-route plan each turn")
-                print(f"[walkthrough loaded: {len(walk_obj)} steps — {mode}]")
+                if len(walk_obj) == 0:
+                    note("[cached walkthrough has no usable steps — playing "
+                         "without it]")
+                    walk_obj = None
+                else:
+                    mode = ("following strictly; LLM recovers on failures"
+                            if args.walkthrough == "strict"
+                            else "fed as an on-route plan each turn")
+                    note(f"[walkthrough loaded: {len(walk_obj)} steps — {mode}]")
 
         seen_finished = False
         while game.alive():
@@ -549,10 +664,10 @@ def main():
                 strict = False
                 if not seen_finished:
                     seen_finished = True
-                    print("\n[walkthrough finished — switching to free LLM "
-                          "play]" if args.plain else
-                          f"\n[{C.YELLOW}📖 walkthrough finished — switching "
-                          f"to free LLM play{C.RESET}]")
+                    note("[walkthrough finished — switching to free LLM "
+                         "play]" if args.plain else
+                         f"[{C.YELLOW}📖 walkthrough finished — switching "
+                         f"to free LLM play{C.RESET}]")
 
             # loop detection: same (command, response-prefix) >=3 times lately
             loop_cmd = None
@@ -561,9 +676,9 @@ def main():
                 top, n = collections.Counter(sigs).most_common(1)[0]
                 if n >= 3:
                     loop_cmd = top[0][0]
-                    print(f"\n[{C.YELLOW}⚡ loop detected on '{loop_cmd}' — "
-                          f"nudging the LLM{C.RESET}]") if not args.plain else \
-                        print(f"\n[loop detected on '{loop_cmd}' — nudging the LLM]")
+                    note(f"[{C.YELLOW}⚡ loop detected on '{loop_cmd}' — "
+                         f"nudging the LLM{C.RESET}]" if not args.plain else
+                         f"[loop detected on '{loop_cmd}' — nudging the LLM]")
 
             walk_ctx = None
             if walk_obj is not None and args.walkthrough == "auto":
@@ -615,10 +730,10 @@ def main():
             # strict mode: recover with the LLM when a step fails or the game asks
             if strict and not walk_obj.finished() \
                     and (looks_failed(out) or QUESTION_RE.search(out)):
-                print("\n[walkthrough step failed — asking the brain for a "
-                      "recovery move]" if args.plain else
-                      f"\n[{C.YELLOW}📖 walkthrough step failed — asking the "
-                      f"brain for a recovery move{C.RESET}]")
+                note("[walkthrough step failed — asking the brain for a "
+                     "recovery move]" if args.plain else
+                     f"[{C.YELLOW}📖 walkthrough step failed — asking the "
+                     f"brain for a recovery move{C.RESET}]")
                 rec = llm_command_nanobot(
                     args.nanobot_bin, history, out,
                     walk_ctx=walk_obj.follower_context(),
@@ -626,8 +741,8 @@ def main():
                          "nothing. Reply with one command that recovers (fix "
                          "the location, take a needed item first, or redo the "
                          "step correctly).")
-                print(f"--- recovery: {rec}" if args.plain else
-                      f"{C.DIM}🤖 recovery: «{rec}»{C.RESET}")
+                note(f"--- recovery: {rec}" if args.plain else
+                     f"{C.DIM}🤖 recovery: «{rec}»{C.RESET}")
                 answer2 = human_confirm()
                 if answer2.lower() in ("q", "quit!", "exit"):
                     quit_sequence()
