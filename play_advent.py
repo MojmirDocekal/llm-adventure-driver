@@ -10,6 +10,8 @@ Usage:
     python3 play_advent.py                    # normal LLM play
     python3 play_advent.py --model glm-4-flash --base-url https://open.bigmodel.cn/api/paas/v4
     python3 play_advent.py --heuristic        # no API key needed (dumb test player)
+    python3 play_advent.py --cmd "dfrotz ~/games/zdungeon.z5" --walkthrough strict
+                                              # follow a walkthrough step by step
 
 At the confirmation prompt:
     ENTER   -> send the proposed command
@@ -146,10 +148,10 @@ class Game:
         self.log.close()
 
 
-def llm_command(base_url, api_key, model, history, game_text):
+def llm_command(base_url, api_key, model, history, game_text, walk_ctx=None):
     """Ask the LLM for exactly one adventure command."""
     system = (
-        "You are an expert player of the 1976 Colossal Cave Adventure game. "
+        "You are an expert player of text-adventure / interactive-fiction games. "
         "You get the latest game output and must reply with EXACTLY ONE command "
         "(one to three plain words, e.g. 'go north', 'take lamp', 'enter building', "
         "'look'). No explanations, no quotes, no punctuation, one line only. "
@@ -163,7 +165,9 @@ def llm_command(base_url, api_key, model, history, game_text):
         msgs.append({"role": "user", "content": resp[-900:]})
         msgs.append({"role": "assistant", "content": cmd})
     msgs.append({"role": "user",
-                 "content": game_text[-1500:] + "\n\nYour next command (one line, only the command):"})
+                 "content": game_text[-1500:]
+                 + (("\n\n" + walk_ctx) if walk_ctx else "")
+                 + "\n\nYour next command (one line, only the command):"})
 
     body = json.dumps({"model": model, "messages": msgs, "temperature": 0.4, "max_tokens": 20}).encode()
     req = urllib.request.Request(
@@ -204,15 +208,16 @@ HEURISTIC_CYCLE = ["take lamp", "enter building", "take food", "take keys", "tak
 
 _FALLBACK_N = 0
 SYSTEM_RULES = (
-    "You are an expert player of the 1976 Colossal Cave Adventure game. "
-    "Reply with EXACTLY ONE command: one to three plain words, e.g. 'go north', "
-    "'take lamp', 'enter building', 'look'. No explanations, no quotes, "
-    "one line only. Explore systematically: carry the lamp, collect treasures, "
-    "remember where you are. If the game asks a question, answer it with a "
-    "short word. Never repeat a move that just failed or that returned you to "
-    "the same place; if stuck, vary your approach or use the walkthrough "
-    "excerpt you are given. Do NOT follow the walkthrough blindly — prefer "
-    "normal play until you detect you are going in circles."
+    "You are an expert player replaying a known walkthrough of this text "
+    "adventure. Reply with EXACTLY ONE command: one to three plain words, "
+    "e.g. 'north', 'take lamp', 'open window'. No explanations, no quotes, "
+    "one line only. The NEXT STEPS list is your plan: normally your next "
+    "command IS the first NEXT STEP (expand shorthand: n=north, s=south, "
+    "e=east, w=west, u=up, d=down, x=examine, z=wait). Deviate only if the "
+    "game output shows you are somewhere unexpected, the step already "
+    "failed, or something urgent is happening (darkness, combat, dying). "
+    "Never repeat a move that just failed or that returned you to the same "
+    "place."
 )
 
 
@@ -229,7 +234,130 @@ def find_nanobot():
 
 
 WALK_DIR = os.path.expanduser("~/games/walkthroughs")
-WALK_BUDGET = 2400      # chars of walkthrough fed per turn
+FOLLOW_AHEAD = 1500     # chars of upcoming walkthrough steps fed per turn
+FOLLOW_BEHIND = 320     # chars of recently completed steps fed for context
+
+
+def norm_cmd(s):
+    """Normalize a command so walkthrough steps match executed commands."""
+    s = s.lower().strip()
+    s = re.sub(r"\([^)]*\)", " ", s)          # strip (10 points)-style notes
+    s = s.replace("'", "").replace('"', "")
+    s = re.sub(r"[.,!?;:]", " ", s)
+    s = re.sub(r"\s+", " ", s).strip(" .")
+    words = s.split()
+    if words and words[0] == "go":
+        words = words[1:]
+    abbr = {"n": "north", "s": "south", "e": "east", "w": "west",
+            "u": "up", "d": "down", "ne": "northeast", "nw": "northwest",
+            "se": "southeast", "sw": "southwest", "x": "examine",
+            "z": "wait", "g": "again", "i": "inventory", "l": "look"}
+    return " ".join(abbr.get(w, w) for w in words)
+
+
+FAIL_RE = re.compile(
+    r"you can'?t|there (is|are) no (way|exit|passage|staircase)|"
+    r"that'?s not a verb|nothing (happens|to |usable)|you don'?t need to|"
+    r"not something you", re.I)
+
+QUESTION_RE = re.compile(
+    r"which do you mean|what do you want to|are you sure|do you really|"
+    r"will you accept|shall i", re.I)
+
+
+def looks_failed(text):
+    """Heuristic: did the game response indicate the command failed?"""
+    return bool(FAIL_RE.search(text))
+
+
+class Walkthrough:
+    """Parsed '>'-step walkthrough with a progress pointer.
+
+    Lines between '>' commands become location labels; the pointer advances
+    when an executed command matches (shorthand-normalized), with a bounded
+    forward resync after detours. follower_context() renders 'recently done
+    + NEXT STEPS' for the LLM prompt.
+    """
+
+    RESYNC_WINDOW = 60      # far resync for distinctive commands
+    NEAR_WINDOW = 5         # movement words match everywhere — near only
+    MOVE_WORDS = {"north", "south", "east", "west", "up", "down",
+                  "northeast", "northwest", "southeast", "southwest",
+                  "look", "wait", "inventory", "again", "enter", "exit"}
+
+    def __init__(self, text):
+        self.steps = []                     # [{"cmd": str, "loc": str}]
+        loc = None
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            if line.startswith(">"):
+                self.steps.append({"cmd": line[1:].strip(), "loc": loc})
+            elif re.fullmatch(r"[-=_*.·—]+", line):
+                continue                    # decorative separator
+            else:
+                loc = line
+        self.norm = [norm_cmd(s["cmd"]) for s in self.steps]
+        self.pos = 0                        # index of next unexecuted step
+        self.miss_streak = 0                # turns since the route last matched
+        self.last_ok_turn = -99
+
+    def __len__(self):
+        return len(self.steps)
+
+    def finished(self):
+        return self.pos >= len(self.steps)
+
+    def peek(self):
+        # strip walkthrough annotations: 'take egg (5 points)' -> 'take egg'
+        return re.sub(r"\s*\([^)]*\)", "", self.steps[self.pos]["cmd"]).strip()
+
+    def last_loc(self):
+        i = min(self.pos, len(self.steps)) - 1
+        return (self.steps[i]["loc"] or "unknown") if i >= 0 else "start"
+
+    def try_advance(self, executed):
+        """Advance if `executed` matches the route; resync forward on detours."""
+        n = norm_cmd(executed)
+        if not n or self.finished():
+            return False
+        if self.norm[self.pos] == n:
+            self.pos += 1
+            self.miss_streak = 0
+            return True
+        window = (self.NEAR_WINDOW if all(w in self.MOVE_WORDS for w in n.split())
+                  else self.RESYNC_WINDOW)
+        for j in range(self.pos + 1, min(self.pos + 1 + window, len(self.steps))):
+            if self.norm[j] == n:
+                self.pos = j + 1
+                self.miss_streak = 0
+                return True
+        self.miss_streak += 1
+        return False
+
+    def follower_context(self, ahead=FOLLOW_AHEAD, behind=FOLLOW_BEHIND):
+        done, total, i = [], 0, self.pos - 1
+        while i >= 0 and total < behind:
+            s = self.steps[i]
+            line = f"  [{s['loc'] or '?'}] {s['cmd']}"
+            done.insert(0, line)
+            total += len(line)
+            i -= 1
+        nxt, total, i = [], 0, self.pos
+        while i < len(self.steps) and total < ahead:
+            s = self.steps[i]
+            line = f"  [{s['loc'] or '?'}] {s['cmd']}"
+            nxt.append(line)
+            total += len(line)
+            i += 1
+        ctx = "WALKTHROUGH FOLLOWER — you are mid-route.\n"
+        if done:
+            ctx += ("Recently completed steps (the LAST one is where you "
+                    "should be now):\n" + "\n".join(done) + "\n")
+        ctx += "NEXT STEPS in order (normally issue the FIRST one now):\n"
+        ctx += "\n".join(nxt)
+        return ctx
 
 
 def walk_path_for(stem):
@@ -266,12 +394,13 @@ def load_walkthrough(stem):
     path = walk_path_for(stem)
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
-            return f.read(WALK_BUDGET).strip()
+            return f.read().strip()
     except OSError:
         return None
 
 
-def llm_command_nanobot(nanobot_bin, history, game_text, walk=None, loop_cmd=None):
+def llm_command_nanobot(nanobot_bin, history, game_text, walk_ctx=None,
+                        loop_cmd=None, note=None):
     """Ask the local nanobot agent CLI (uses its configured model preset)."""
     turns = "".join(
         f"--- previous command: {c}\n{r[-400:]}\n" for c, r in history[-3:]
@@ -279,15 +408,15 @@ def llm_command_nanobot(nanobot_bin, history, game_text, walk=None, loop_cmd=Non
     prompt = (SYSTEM_RULES
               + "\n\nRECENT GAME OUTPUT:\n" + turns
               + "\nCURRENT GAME OUTPUT:\n" + game_text[-1200:])
-    if walk:
-        prompt += ("\n\nWALKTHROUGH EXCERPT (for orientation; follow it only "
-                   "from the step matching your current location):\n" + walk)
+    if walk_ctx:
+        prompt += "\n\n" + walk_ctx
+    if note:
+        prompt += "\n\nNOTE: " + note
     if loop_cmd:
         prompt += (f"\n\nWARNING: You are stuck in a loop repeating '{loop_cmd}' "
                    "and getting nowhere. Break the loop: try a different direction, "
-                   "examine or use items, or take the NEXT step from the walkthrough "
-                   "starting at the last point you recognize. Do not go back the way "
-                   "you came.")
+                   "examine or use items, or take the FIRST NEXT STEP from the "
+                   "walkthrough. Do not go back the way you came.")
     prompt += "\n\nYour next command (one line, only the command):"
     try:
         res = subprocess.run(
@@ -329,9 +458,12 @@ def main():
                     help="brain: local nanobot CLI (default) or direct z.ai API")
     ap.add_argument("--nanobot-bin", default=find_nanobot(),
                     help="path to the nanobot CLI")
-    ap.add_argument("--walkthrough", choices=("auto", "off"), default="auto",
-                    help="auto: fetch a walkthrough via nanobot once per game "
-                         "and feed it as anti-loop context (default); off: skip")
+    ap.add_argument("--walkthrough", choices=("auto", "strict", "off"),
+                    default="auto",
+                    help="auto: track progress, feed upcoming walkthrough "
+                         "steps as the plan each turn (default); strict: send "
+                         "walkthrough commands directly, LLM only recovers on "
+                         "failures; off: skip")
     args = ap.parse_args()
 
     if args.llm == "api" and not args.heuristic and not args.api_key:
@@ -339,7 +471,12 @@ def main():
     if args.llm == "nanobot" and not os.path.exists(args.nanobot_bin):
         sys.exit(f"nanobot CLI not found at {args.nanobot_bin}")
 
-    game = Game([os.path.expanduser(t) for t in shlex.split(args.cmd)])
+    cmd_list = shlex.split(args.cmd)
+    # dfrotz without flags: disable MORE pagination so turns read cleanly
+    if (cmd_list and os.path.basename(cmd_list[0]).startswith("dfrotz")
+            and not any(a.startswith("-") for a in cmd_list[1:])):
+        cmd_list.insert(1, "-m")
+    game = Game([os.path.expanduser(t) for t in cmd_list])
 
     def show(text):
         print(text if args.plain else decorate(text), end="")
@@ -356,6 +493,22 @@ def main():
         confirm_fmt = "[Enter=send | type your own | q=quit] > "
     history = []   # list of (command, response)
     turn = 0
+
+    def human_confirm():
+        try:
+            return input(confirm_fmt).strip()
+        except EOFError:
+            return ""          # non-interactive: auto-confirm
+
+    def quit_sequence():
+        game.send("quit")
+        o = game.read_until_prompt()
+        show(o)
+        if "quit now" in o.lower():
+            game.send("y")
+            o = game.read_until_prompt()
+            show(o)
+
     try:
         # startup: instructions question
         out = game.read_until_prompt()
@@ -366,24 +519,41 @@ def main():
             show(out)
 
         # --- walkthrough: cached in ~/games/walkthroughs/, fetched once ---
-        walk = None
+        walk_obj = None
         stem = os.path.splitext(os.path.basename(
             shlex.split(args.cmd)[-1]))[0]
-        if args.walkthrough == "auto":
-            walk = load_walkthrough(stem)
-            if walk is None:
+        if args.walkthrough != "off":
+            text = load_walkthrough(stem)
+            if text is None:
                 print(f"\n[no walkthrough for '{stem}' — asking nanobot to "
                       f"find and save one to {WALK_DIR}/ (one-time, may take a "
                       "minute or two)...]")
                 if fetch_walkthrough(args.nanobot_bin, stem, out):
-                    walk = load_walkthrough(stem)
+                    text = load_walkthrough(stem)
                     print("[walkthrough saved — it will be reused on future "
                           "runs]")
                 else:
                     print("[no walkthrough obtained — playing without it]")
+            if text:
+                walk_obj = Walkthrough(text)
+                mode = ("following strictly; LLM recovers on failures"
+                        if args.walkthrough == "strict"
+                        else "fed as an on-route plan each turn")
+                print(f"[walkthrough loaded: {len(walk_obj)} steps — {mode}]")
 
+        seen_finished = False
         while game.alive():
             turn += 1
+            strict = args.walkthrough == "strict" and walk_obj is not None
+            if strict and walk_obj.finished():
+                strict = False
+                if not seen_finished:
+                    seen_finished = True
+                    print("\n[walkthrough finished — switching to free LLM "
+                          "play]" if args.plain else
+                          f"\n[{C.YELLOW}📖 walkthrough finished — switching "
+                          f"to free LLM play{C.RESET}]")
+
             # loop detection: same (command, response-prefix) >=3 times lately
             loop_cmd = None
             if len(history) >= 3:
@@ -394,28 +564,43 @@ def main():
                     print(f"\n[{C.YELLOW}⚡ loop detected on '{loop_cmd}' — "
                           f"nudging the LLM{C.RESET}]") if not args.plain else \
                         print(f"\n[loop detected on '{loop_cmd}' — nudging the LLM]")
-            if args.heuristic:
+
+            walk_ctx = None
+            if walk_obj is not None and args.walkthrough == "auto":
+                walk_ctx = walk_obj.follower_context()
+                if walk_obj.miss_streak >= 4:
+                    walk_ctx += (f"\n\nNOTE: you have strayed off the walkthrough "
+                                 f"route for {walk_obj.miss_streak} turns (last "
+                                 f"matched location: {walk_obj.last_loc()}). "
+                                 f"Handle one urgent thing if needed, then get "
+                                 f"back on the route — the NEXT STEPS show the way.")
+
+            if strict:
+                cmd = walk_obj.peek()
+            elif args.heuristic:
                 cmd = heuristic_command(turn)
             elif args.llm == "nanobot":
                 cmd = llm_command_nanobot(args.nanobot_bin, history, out,
-                                          walk=walk, loop_cmd=loop_cmd)
+                                          walk_ctx=walk_ctx, loop_cmd=loop_cmd)
             else:
-                cmd = llm_command(args.base_url, args.api_key, args.model, history, out)
+                cmd = llm_command(args.base_url, args.api_key, args.model,
+                                  history, out, walk_ctx=walk_ctx)
 
-            print(suggest_fmt.format(turn=turn, cmd=cmd))
-            try:
-                answer = input(confirm_fmt).strip()
-            except EOFError:
-                answer = ""       # non-interactive: auto-confirm
+            step_note = ""
+            if walk_obj is not None and not walk_obj.finished() \
+                    and (strict or turn - walk_obj.last_ok_turn <= 2):
+                s = walk_obj.steps[walk_obj.pos]
+                if args.plain:
+                    step_note = (f"  | step {walk_obj.pos + 1}/"
+                                 f"{len(walk_obj)}: {s['cmd']}")
+                else:
+                    step_note = (f"  {C.DIM}📖 step {walk_obj.pos + 1}/"
+                                 f"{len(walk_obj)}: {s['cmd']}{C.RESET}")
+            print(suggest_fmt.format(turn=turn, cmd=cmd) + step_note)
 
+            answer = human_confirm()
             if answer.lower() in ("q", "quit!", "exit"):
-                game.send("quit")
-                out = game.read_until_prompt()
-                show(out)
-                if "quit now" in out.lower():
-                    game.send("y")
-                    out = game.read_until_prompt()
-                    show(out)
+                quit_sequence()
                 break
             if answer:
                 cmd = answer      # human override
@@ -424,6 +609,37 @@ def main():
             out = game.read_until_prompt()
             show(out)
             history.append((cmd, out))
+            if walk_obj is not None and walk_obj.try_advance(cmd):
+                walk_obj.last_ok_turn = turn
+
+            # strict mode: recover with the LLM when a step fails or the game asks
+            if strict and not walk_obj.finished() \
+                    and (looks_failed(out) or QUESTION_RE.search(out)):
+                print("\n[walkthrough step failed — asking the brain for a "
+                      "recovery move]" if args.plain else
+                      f"\n[{C.YELLOW}📖 walkthrough step failed — asking the "
+                      f"brain for a recovery move{C.RESET}]")
+                rec = llm_command_nanobot(
+                    args.nanobot_bin, history, out,
+                    walk_ctx=walk_obj.follower_context(),
+                    note="The planned walkthrough step just failed or did "
+                         "nothing. Reply with one command that recovers (fix "
+                         "the location, take a needed item first, or redo the "
+                         "step correctly).")
+                print(f"--- recovery: {rec}" if args.plain else
+                      f"{C.DIM}🤖 recovery: «{rec}»{C.RESET}")
+                answer2 = human_confirm()
+                if answer2.lower() in ("q", "quit!", "exit"):
+                    quit_sequence()
+                    break
+                if answer2:
+                    rec = answer2   # human override
+                game.send(rec)
+                out = game.read_until_prompt()
+                show(out)
+                history.append((rec, out))
+                if walk_obj.try_advance(rec):
+                    walk_obj.last_ok_turn = turn
             if not game.alive():
                 break
     finally:
