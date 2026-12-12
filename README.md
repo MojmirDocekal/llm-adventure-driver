@@ -1,5 +1,9 @@
 # 🐉 LLM Text-Adventure Driver
 
+> ⚠️ **Very alpha.** Written in one evening with an AI assistant, tested only
+> on **Linux (Manjaro)** against `advent` (open-adventure 1.21) and
+> `dfrotz` 2.55 (Zork I, Dungeon). Expect rough edges — issues and PRs welcome.
+
 A small Python script that lets an LLM play classic text-adventure games
 (Colossal Cave Adventure, Zork, Dungeon, …) **with you in the loop**:
 the model proposes each move, you confirm it with `Enter`, override it,
@@ -8,6 +12,23 @@ or quit — turn by turn.
 The "brain" is the [nanobot](https://github.com/nanobot-ai/nanobot) CLI
 with whatever model preset it's configured for — no API keys needed.
 A direct OpenAI-compatible HTTP mode (e.g. z.ai GLM-Flash) is also built in.
+
+## Prerequisites
+
+- **Linux** (the script drives the game through a pty; developed and tested on
+  Manjaro only — macOS will probably work, Windows: try WSL)
+- **Python 3.9+** — standard library only, nothing to `pip install`
+- **A game**, e.g. one of:
+  - `advent` — on Manjaro/Arch: package `open-advent` (AUR);
+    Debian/Ubuntu: `bsdgames`
+  - a Z-machine interpreter for Infocom games — Manjaro/Arch:
+    `sudo pacman -S frotz-dumb` (provides `dfrotz`); Debian/Ubuntu:
+    `sudo apt install frotz` — plus the story files themselves
+    (**not included**, see Notes below)
+- **nanobot CLI** for the default LLM brain — e.g. `uv tool install nanobot-ai`
+  or `pipx install nanobot-ai` (optional: only needed for `--llm nanobot`;
+  otherwise a z.ai/OpenAI-compatible API key for `--llm api`, or run
+  `--heuristic` with no LLM at all)
 
 ## Features
 
